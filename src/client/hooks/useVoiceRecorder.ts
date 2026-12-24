@@ -8,8 +8,25 @@ interface UseVoiceRecorderOptions {
 
 const SILENCE_RMS_THRESHOLD = 0.02;
 const MIN_SPEECH_MS = 250;
-const PAUSE_STOP_MS = 1700;
+const PAUSE_STOP_MS = 1600;
 const MAX_RECORDING_MS = 35_000;
+
+function formatMicrophoneError(err: unknown): string {
+  if (err instanceof DOMException) {
+    if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+      return "Microphone permission was denied. Allow mic access in your browser settings or use the text input below.";
+    }
+    if (err.name === "NotFoundError" || err.name === "DevicesNotFoundError") {
+      return "No microphone was detected on this device. Connect a mic or use the text input below.";
+    }
+    if (err.name === "NotReadableError") {
+      return "Microphone is busy in another application. Close other audio apps or use text input.";
+    }
+  }
+  return err instanceof Error
+    ? `Could not access microphone: ${err.message}`
+    : "Could not access microphone.";
+}
 
 export function useVoiceRecorder({
   autoStopOnPause,
@@ -17,6 +34,7 @@ export function useVoiceRecorder({
   onError,
 }: UseVoiceRecorderOptions) {
   const [isRecording, setIsRecording] = useState(false);
+  const [speechDetected, setSpeechDetected] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -46,6 +64,7 @@ export function useVoiceRecorder({
     }
     mediaRecorderRef.current = null;
     setAudioLevel(0);
+    setSpeechDetected(false);
     setIsRecording(false);
   }, []);
 
@@ -69,12 +88,13 @@ export function useVoiceRecorder({
     if (isRecording) return;
 
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-      onError("Microphone recording is not supported in this browser.");
+      onError("Microphone recording is not supported in this browser. Use the text input below.");
       return;
     }
 
     cancelledRef.current = false;
     chunksRef.current = [];
+    setSpeechDetected(false);
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -113,7 +133,6 @@ export function useVoiceRecorder({
         }
       };
 
-      // Web Audio API pause/silence detector
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -143,8 +162,9 @@ export function useVoiceRecorder({
           const now = Date.now();
           if (rms >= SILENCE_RMS_THRESHOLD) {
             speechAccumMs += 100;
-            if (speechAccumMs >= MIN_SPEECH_MS) {
+            if (speechAccumMs >= MIN_SPEECH_MS && !hasSpoken) {
               hasSpoken = true;
+              setSpeechDetected(true);
             }
             silenceStart = null;
           } else if (autoStopOnPause && hasSpoken) {
@@ -165,11 +185,7 @@ export function useVoiceRecorder({
       setIsRecording(true);
     } catch (err) {
       cleanupMedia();
-      onError(
-        err instanceof Error
-          ? `Could not access microphone: ${err.message}`
-          : "Could not access microphone."
-      );
+      onError(formatMicrophoneError(err));
     }
   }, [
     autoStopOnPause,
@@ -182,6 +198,7 @@ export function useVoiceRecorder({
 
   return {
     isRecording,
+    speechDetected,
     audioLevel,
     startRecording,
     stopRecording,

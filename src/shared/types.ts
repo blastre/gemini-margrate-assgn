@@ -9,12 +9,22 @@ export type Mood =
 
 export type ConsentStatus = "not_given" | "hesitant" | "given" | "refused";
 
+export type UnderlyingConcern =
+  | "feeling_cold"
+  | "privacy_embarrassment"
+  | "discomfort"
+  | "fear_of_slipping"
+  | "wanting_independence";
+
 export interface MargaretState {
   mood: Mood;
   trust: number;
   consent: ConsentStatus;
   memories: string[];
   distress: boolean;
+  underlyingConcern: UnderlyingConcern;
+  concernRevealed: boolean;
+  studentStressCount: number;
 }
 
 export interface MargaretModelOutput {
@@ -24,6 +34,7 @@ export interface MargaretModelOutput {
   consent: ConsentStatus;
   memory_updates: string[];
   distress: boolean;
+  concern_revealed?: boolean;
 }
 
 export interface TranscriptEntry {
@@ -78,20 +89,28 @@ export interface TurnResponse {
   turnUsage: TokenUsage;
 }
 
-export interface FeedbackCategory {
+export interface FeedbackDimension {
   score: number;
-  summary: string;
-  evidence: string[];
+  explanation: string;
+  excerpts: string[];
+  improvement: string;
+}
+
+export interface KeyConversationMoment {
+  excerpt: string;
+  what_went_well: string;
+  missed_opportunity: string;
+  better_response: string;
 }
 
 export interface SimulationFeedback {
   overall_score: number;
-  communication: FeedbackCategory;
-  consent: FeedbackCategory;
-  dignity: FeedbackCategory;
-  strengths: string[];
-  improvements: string[];
-  evidence_quotes: string[];
+  empathy: FeedbackDimension;
+  active_listening: FeedbackDimension;
+  consent: FeedbackDimension;
+  dignity: FeedbackDimension;
+  communication: FeedbackDimension;
+  key_moments: KeyConversationMoment[];
   note: string;
   usage: TokenUsage;
 }

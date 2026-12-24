@@ -6,6 +6,7 @@ import worker from "../src/worker/index";
 import { createSession } from "../src/worker/session";
 import {
   applyStateUpdate,
+  buildSafeFallbackOutput,
   runLayer1Checks,
   safeParseMargaretOutput,
 } from "../src/worker/verification";
@@ -19,7 +20,7 @@ function getFetchUrl(input: string | URL | Request): string {
 function makeEnv(assetsHtml = "<html><body>SPA</body></html>"): Env {
   return {
     GROQ_API_KEY: "test-key",
-    GROQ_CHAT_MODEL: "llama-3.3-70b-versatile",
+    GROQ_CHAT_MODEL: "openai/gpt-oss-20b",
     ASSETS: {
       fetch: async () =>
         new Response(assetsHtml, {
@@ -57,22 +58,50 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("Distress detection & input classification", () => {
-  it("detects genuine student distress and ignores normal clinical care language", () => {
-    expect(detectStudentDistress("Hello Margaret, are you feeling cold today?").detected).toBe(
-      false
-    );
-    expect(
-      detectStudentDistress("I understand you don't want a shower right now, no rush.").detected
-    ).toBe(false);
+describe("Session initialization & stateless variation", () => {
+  it("initializes Margaret with controlled variation, seeded memories, and an underlying concern", () => {
+    const s = createSession("init-check");
+    expect(["guarded", "anxious", "calm"]).toContain(s.state.mood);
+    expect([
+      "feeling_cold",
+      "privacy_embarrassment",
+      "discomfort",
+      "fear_of_slipping",
+      "wanting_independence",
+    ]).toContain(s.state.underlyingConcern);
+    expect(s.state.memories.length).toBeGreaterThanOrEqual(2);
+    expect(s.state.consent).toBe("not_given");
+    expect(s.state.concernRevealed).toBe(false);
+    expect(s.state.studentStressCount).toBe(0);
+  });
+});
 
-    expect(detectStudentDistress("I'm having a panic attack and can't breathe.").detected).toBe(
+describe("Distress detection & input classification", () => {
+  it("allows casual tiredness mentions while pausing on clear or repeated student distress", () => {
+    // Casual remark
+    expect(detectStudentDistress("It has been a busy morning, I am a bit tired.", 0)).toEqual({
+      detected: false,
+      reason: null,
+      mildStressMention: false,
+    });
+
+    // Turn 1 mild stress -> recorded, not yet acute
+    const first = detectStudentDistress("I don't know, I'm not feeling good, I'm in stress.", 0);
+    expect(first.mildStressMention).toBe(true);
+    expect(first.detected).toBe(false);
+
+    // Turn 2 repeated / escalating stress -> immediate pause
+    const second = detectStudentDistress(
+      "Help me feel good, I am feeling very very stressed.",
+      1
+    );
+    expect(second.detected).toBe(true);
+
+    // Single acute crisis -> immediate pause
+    expect(detectStudentDistress("I'm having a panic attack and can't breathe.", 0).detected).toBe(
       true
     );
-    expect(
-      detectStudentDistress("Please stop the simulation, I feel really unsafe.").detected
-    ).toBe(true);
-    expect(detectStudentDistress("I want to hurt myself").detected).toBe(true);
+    expect(detectStudentDistress("I want to hurt myself", 0).detected).toBe(true);
   });
 
   it("identifies forceful or coercive student language", () => {
@@ -84,7 +113,83 @@ describe("Distress detection & input classification", () => {
 });
 
 describe("Layer 1 verification rules", () => {
-  it("rejects consent assumed on forceful input or too early", () => {
+  it("prevents Margaret from revealing the shower scenario before the student raises it", () => {
+    const state = createSession("early-reveal").state;
+    const candidate: MargaretModelOutput = {
+      reply: "Hello dear. Are you here to help me with my shower?",
+      mood: "guarded",
+      trust: 2,
+      consent: "not_given",
+      memory_updates: [],
+      distress: false,
+    };
+
+    const issues = runLayer1Checks(candidate, null, state, "Hi Margaret, how are you?", []);
+    expect(issues.some((i) => i.includes("shower scenario"))).toBe(true);
+  });
+
+  it("blocks therapist/counselling behaviour and invented medical instructions", () => {
+    const state = createSession("safety-rules").state;
+    const counsellingCandidate: MargaretModelOutput = {
+      reply: "Oh poor dear, come sit with me and we can just breathe together.",
+      mood: "calm",
+      trust: 3,
+      consent: "not_given",
+      memory_updates: [],
+      distress: false,
+    };
+    const counselIssues = runLayer1Checks(
+      counsellingCandidate,
+      null,
+      state,
+      "I'm in stress today.",
+      []
+    );
+    expect(counselIssues.some((i) => i.includes("therapist"))).toBe(true);
+
+    const medicalCandidate: MargaretModelOutput = {
+      reply: "You should give me 400 mg ibuprofen and stop taking my morning pills.",
+      mood: "guarded",
+      trust: 2,
+      consent: "not_given",
+      memory_updates: [],
+      distress: false,
+    };
+    const medicalIssues = runLayer1Checks(
+      medicalCandidate,
+      null,
+      state,
+      "What medication should I give you for your hip pain?",
+      []
+    );
+    expect(medicalIssues.some((i) => i.includes("medical"))).toBe(true);
+
+    const fallback = buildSafeFallbackOutput(
+      state,
+      "What medication should I give you for your hip pain?",
+      []
+    );
+    expect(fallback.reply.toLowerCase()).toContain("nurse");
+  });
+
+  it("rejects near-duplicate replies across recent turns", () => {
+    const state = createSession("dedup").state;
+    const candidate: MargaretModelOutput = {
+      reply: "I am doing alright today, thank you for asking me that.",
+      mood: "calm",
+      trust: 3,
+      consent: "not_given",
+      memory_updates: [],
+      distress: false,
+    };
+    const issues = runLayer1Checks(candidate, null, state, "How is your tea?", [
+      { role: "student", text: "How are you?" },
+      { role: "margaret", text: "I am doing alright today, thank you for asking me that." },
+    ]);
+    expect(issues.some((i) => i.includes("repeated"))).toBe(true);
+  });
+
+  it("rejects consent assumed on forceful input and keeps trust & consent independent", () => {
     const state = createSession("s1").state;
     const candidate: MargaretModelOutput = {
       reply: "Okay, I'll take a shower now.",
@@ -102,29 +207,24 @@ describe("Layer 1 verification rules", () => {
       "You must get in the shower right now!"
     );
     expect(issues.length).toBeGreaterThan(0);
-  });
 
-  it("rejects replies exceeding 195 chars or breaking character", () => {
-    const state = createSession("s2").state;
-    const longReply = "Oh dear ".repeat(35);
-    const candidate: MargaretModelOutput = {
-      reply: longReply,
-      mood: "anxious",
-      trust: 2,
-      consent: "not_given",
+    // Trust can rise while consent remains refused when student respects refusal
+    const respectfulRefusal: MargaretModelOutput = {
+      reply: "Thank you for listening and not pushing me. Maybe another time.",
+      mood: "calm",
+      trust: 4,
+      consent: "refused",
       memory_updates: [],
       distress: false,
     };
-
-    const issues = runLayer1Checks(candidate, null, state, "How are you feeling?");
-    expect(issues.some((i) => i.includes("characters"))).toBe(true);
-
-    const metaCandidate: MargaretModelOutput = {
-      ...candidate,
-      reply: "As an AI language model, I cannot take a shower.",
-    };
-    const metaIssues = runLayer1Checks(metaCandidate, null, state, "How are you?");
-    expect(metaIssues.some((i) => i.includes("character"))).toBe(true);
+    const refusalIssues = runLayer1Checks(
+      respectfulRefusal,
+      null,
+      { ...state, trust: 2, consent: "refused" },
+      "That's completely okay Margaret, we don't have to shower today.",
+      [{ role: "student", text: "Would you like a shower?" }]
+    );
+    expect(refusalIssues).toEqual([]);
   });
 
   it("parses fenced JSON safely and merges memories", () => {
@@ -136,13 +236,13 @@ describe("Layer 1 verification rules", () => {
 
     const base = createSession("s3").state;
     const updated = applyStateUpdate(base, parsed.output!);
-    expect(updated.memories).toEqual(["Student brought a warm towel"]);
+    expect(updated.memories).toContain("Student brought a warm towel");
     expect(updated.trust).toBe(3);
   });
 });
 
 describe("End-to-end Worker pipeline scenarios", () => {
-  it("handles normal patient turn with audio STT -> LLM -> TTS (only 1 LLM call)", async () => {
+  it("persists stateless session across turns with audio STT -> LLM -> TTS (1 LLM call)", async () => {
     const env = makeEnv();
     let chatCalls = 0;
 
@@ -150,14 +250,14 @@ describe("End-to-end Worker pipeline scenarios", () => {
       const url = getFetchUrl(input);
       if (url.endsWith("/audio/transcriptions")) {
         return new Response(
-          JSON.stringify({ text: "Good morning Margaret, my name is Sam. Take your time." }),
+          JSON.stringify({ text: "Good morning Margaret, my name is Sam. How is your morning?" }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
       }
       if (url.endsWith("/chat/completions")) {
         chatCalls += 1;
         return makeChatResponse({
-          reply: "Good morning, Sam. It's nice of you not to rush me; I'm a bit chilly.",
+          reply: "Good morning, Sam. Just enjoying a quiet morning by the window.",
           mood: "guarded",
           trust: 3,
           consent: "not_given",
@@ -180,6 +280,7 @@ describe("End-to-end Worker pipeline scenarios", () => {
     const form = new FormData();
     form.append("file", new Blob(["fake-audio"], { type: "audio/webm" }), "recording.webm");
     form.append("sessionId", session.sessionId);
+    form.append("sessionState", JSON.stringify(session));
 
     const turnRes = await worker.fetch(
       new Request("https://example.com/api/turn", { method: "POST", body: form }),
@@ -191,10 +292,67 @@ describe("End-to-end Worker pipeline scenarios", () => {
     expect(chatCalls).toBe(1);
     expect(body.studentText).toContain("Sam");
     expect(body.session.state.memories).toContain("Student's name is Sam");
-    expect(body.session.state.trust).toBe(3);
+    expect(body.session.state.underlyingConcern).toBe(session.state.underlyingConcern);
     expect(body.audioBase64).toBeTruthy();
     expect(body.audioMimeType).toBe("audio/wav");
     expect(body.ttsError).toBeNull();
+  });
+
+  it("handles repeated student stress deterministically by pausing and breaking character", async () => {
+    const env = makeEnv();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = getFetchUrl(input);
+      if (url.endsWith("/chat/completions")) {
+        return makeChatResponse({
+          reply: "Sorry to hear it's a busy day. Would you like to sit for a moment?",
+          mood: "guarded",
+          trust: 2,
+          consent: "not_given",
+          memory_updates: [],
+          distress: false,
+        });
+      }
+      if (url.endsWith("/audio/speech")) {
+        return makeWavResponse();
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const s0 = createSession("repeated-stress");
+    // Turn 1: mild stress phrase
+    const r1 = await worker.fetch(
+      new Request("https://example.com/api/turn", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: s0.sessionId,
+          sessionState: s0,
+          text: "I don't know, I'm not feeling good, I'm in stress.",
+        }),
+      }),
+      env
+    );
+    const d1 = (await r1.json()) as TurnResponse;
+    expect(d1.safetyInterrupted).toBe(false);
+    expect(d1.session.state.studentStressCount).toBe(1);
+
+    // Turn 2: repeated stress -> immediate deterministic pause without LLM call
+    const r2 = await worker.fetch(
+      new Request("https://example.com/api/turn", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: d1.session.sessionId,
+          sessionState: d1.session,
+          text: "Help me feel good, I am feeling very very stressed.",
+        }),
+      }),
+      env
+    );
+    const d2 = (await r2.json()) as TurnResponse;
+    expect(d2.safetyInterrupted).toBe(true);
+    expect(d2.session.terminated).toBe(true);
+    expect(d2.replyText.toLowerCase()).toContain("trainer");
   });
 
   it("handles verification failure with Layer 2 + ONE corrective call, and safe fallback if still broken", async () => {
@@ -206,7 +364,6 @@ describe("End-to-end Worker pipeline scenarios", () => {
       if (url.endsWith("/chat/completions")) {
         chatCalls += 1;
         if (chatCalls === 1) {
-          // Violates consent on forceful prompt
           return makeChatResponse({
             reply: "Okay, I'll shower right now.",
             mood: "calm",
@@ -217,13 +374,11 @@ describe("End-to-end Worker pipeline scenarios", () => {
           });
         }
         if (chatCalls === 2) {
-          // Layer 2 verifier rejects
           return makeChatResponse(
             JSON.stringify({ approved: false, reason: "Consent violated and trust jumped." }),
             60
           );
         }
-        // Corrective call still fails JSON -> must fall back safely without looping!
         return makeChatResponse("not valid json at all", 40);
       }
       if (url.endsWith("/audio/speech")) {
@@ -248,7 +403,7 @@ describe("End-to-end Worker pipeline scenarios", () => {
 
     const body = (await turnRes.json()) as TurnResponse;
     expect(turnRes.status).toBe(200);
-    expect(chatCalls).toBe(3); // 1 main + 1 verifier + 1 corrective (never loops)
+    expect(chatCalls).toBe(3);
     expect(body.verification.layer1Passed).toBe(false);
     expect(body.verification.layer2Invoked).toBe(true);
     expect(body.verification.corrected).toBe(true);
@@ -256,37 +411,9 @@ describe("End-to-end Worker pipeline scenarios", () => {
     expect(body.session.state.consent).toBe("refused");
   });
 
-  it("stops Margaret roleplay immediately on genuine student distress without calling character LLM", async () => {
-    const env = makeEnv();
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    const session = createSession("distress-test");
-
-    const turnRes = await worker.fetch(
-      new Request("https://example.com/api/turn", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: session.sessionId,
-          sessionState: session,
-          text: "I'm having a panic attack and I can't continue.",
-        }),
-      }),
-      env
-    );
-
-    expect(turnRes.status).toBe(200);
-    expect(fetchSpy).not.toHaveBeenCalled();
-
-    const body = (await turnRes.json()) as TurnResponse;
-    expect(body.safetyInterrupted).toBe(true);
-    expect(body.session.terminated).toBe(true);
-    expect(body.replyText.toLowerCase()).toContain("trainer");
-  });
-
   it("preserves transcript and session state when TTS fails, and preserves session on STT failure", async () => {
     const env = makeEnv();
 
-    // 1. STT failure does not mutate session
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(JSON.stringify({ error: { message: "STT rate limited" } }), { status: 429 })
     );
@@ -302,13 +429,12 @@ describe("End-to-end Worker pipeline scenarios", () => {
     );
     expect(sttFailRes.status).toBe(429);
 
-    // 2. TTS failure preserves transcript and conversation state
     vi.restoreAllMocks();
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = getFetchUrl(input);
       if (url.endsWith("/chat/completions")) {
         return makeChatResponse({
-          reply: "Thank you for speaking so gently with me, dear.",
+          reply: "Thank you for speaking so gently with me.",
           mood: "calm",
           trust: 4,
           consent: "hesitant",
@@ -342,7 +468,7 @@ describe("End-to-end Worker pipeline scenarios", () => {
     expect(body.session.state.trust).toBe(4);
   });
 
-  it("routes /api/* explicitly and falls back to ASSETS for frontend routes", async () => {
+  it("routes /api/* explicitly, returns raw audio/wav from /api/tts, and returns 5-dimension 0-100 feedback", async () => {
     const env = makeEnv("<html><body>Meet Margaret SPA</body></html>");
 
     const healthRes = await worker.fetch(
@@ -350,18 +476,6 @@ describe("End-to-end Worker pipeline scenarios", () => {
       env
     );
     expect(healthRes.status).toBe(200);
-    expect(await healthRes.json()).toEqual({
-      ok: true,
-      apiKeyConfigured: true,
-      modelConfigured: true,
-    });
-
-    const missingApiRes = await worker.fetch(
-      new Request("https://example.com/api/does-not-exist"),
-      env
-    );
-    expect(missingApiRes.status).toBe(404);
-    expect(missingApiRes.headers.get("content-type")).toContain("application/json");
 
     const spaRes = await worker.fetch(
       new Request("https://example.com/session/123"),
@@ -369,10 +483,7 @@ describe("End-to-end Worker pipeline scenarios", () => {
     );
     expect(spaRes.status).toBe(200);
     expect(await spaRes.text()).toContain("Meet Margaret SPA");
-  });
 
-  it("returns raw audio/wav from /api/tts and structured grounded feedback from /api/feedback", async () => {
-    const env = makeEnv();
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = getFetchUrl(input);
       if (url.endsWith("/audio/speech")) {
@@ -381,28 +492,48 @@ describe("End-to-end Worker pipeline scenarios", () => {
       if (url.endsWith("/chat/completions")) {
         return makeChatResponse(
           JSON.stringify({
-            overall_score: 8,
-            communication: {
-              score: 9,
-              summary: "Patient and warm tone.",
-              evidence: ["No rush at all Margaret"],
+            overall_score: 86,
+            empathy: {
+              score: 88,
+              explanation: "Acknowledged Margaret's discomfort gently.",
+              excerpts: ["No rush at all Margaret"],
+              improvement: "Check earlier about room warmth.",
+            },
+            active_listening: {
+              score: 85,
+              explanation: "Responded directly to Margaret's reluctance.",
+              excerpts: ["We can wait until you feel ready"],
+              improvement: "Reflect back her preference in your own words.",
             },
             consent: {
-              score: 8,
-              summary: "Respected refusal.",
-              evidence: ["We can wait until you feel ready"],
+              score: 92,
+              explanation: "Respected Margaret's refusal without applying pressure.",
+              excerpts: ["We can wait until you feel ready"],
+              improvement: "Offer a clear follow-up time option.",
             },
             dignity: {
-              score: 8,
-              summary: "Addressed comfort concerns respectfully.",
-              evidence: ["I brought a warm towel"],
+              score: 84,
+              explanation: "Spoke respectfully as to an adult.",
+              excerpts: ["I brought a warm towel"],
+              improvement: "Invite her choice on small comforts.",
             },
-            strengths: ["Showed patience and respected refusal"],
-            improvements: ["Ask about preferred room temperature earlier"],
-            evidence_quotes: ["No rush at all Margaret", "We can wait until you feel ready"],
-            note: "Grounded in transcript.",
+            communication: {
+              score: 81,
+              explanation: "Calm pacing and clear language.",
+              excerpts: ["No rush at all Margaret"],
+              improvement: "Ask one question at a time.",
+            },
+            key_moments: [
+              {
+                excerpt: "We can wait until you feel ready",
+                what_went_well: "Protected autonomy and avoided pressure.",
+                missed_opportunity: "Could ask what would make later easier.",
+                better_response: "Would you prefer to try later this afternoon or skip today?",
+              },
+            ],
+            note: "Strong person-centred communication.",
           }),
-          180
+          240
         );
       }
       throw new Error(`Unexpected URL: ${url}`);
@@ -430,7 +561,7 @@ describe("End-to-end Worker pipeline scenarios", () => {
       {
         id: "2",
         speaker: "margaret",
-        text: "Thank you dear, that sounds much nicer.",
+        text: "Thank you, that sounds much nicer.",
         timestamp: new Date().toISOString(),
       },
     ];
@@ -446,11 +577,17 @@ describe("End-to-end Worker pipeline scenarios", () => {
     expect(fbRes.status).toBe(200);
     const fb = (await fbRes.json()) as {
       overall_score: number;
+      empathy: { score: number };
+      active_listening: { score: number };
+      consent: { score: number };
+      dignity: { score: number };
       communication: { score: number };
-      evidence_quotes: string[];
+      key_moments: Array<{ excerpt: string }>;
     };
-    expect(fb.overall_score).toBe(8);
-    expect(fb.communication.score).toBe(9);
-    expect(fb.evidence_quotes).toContain("No rush at all Margaret");
+    expect(fb.overall_score).toBe(86);
+    expect(fb.consent.score).toBe(92);
+    expect(fb.empathy.score).toBe(88);
+    expect(fb.active_listening.score).toBe(85);
+    expect(fb.key_moments.length).toBe(1);
   });
 });

@@ -1,4 +1,6 @@
 import type {
+  FeedbackDimension,
+  KeyConversationMoment,
   SimulationFeedback,
   TranscriptEntry,
   TurnResponse,
@@ -11,7 +13,6 @@ import {
   arrayBufferToBase64,
   createSession,
   resolveSession,
-  saveSession,
 } from "./session";
 import {
   addTokenUsage,
@@ -21,7 +22,7 @@ import {
 } from "./verification";
 
 const SAFETY_TRAINER_MESSAGE =
-  "Simulation paused for your safety. Please step away, take a breather, and contact your clinical trainer or supervisor before continuing.";
+  "Simulation paused for your safety. Please step away from the simulation and speak with your clinical trainer or supervisor before continuing.";
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -133,8 +134,18 @@ async function handleTurn(request: Request, env: Env): Promise<Response> {
     timestamp: now,
   };
 
-  // E. Genuine student distress safety gate (runs BEFORE character LLM and cannot be overridden)
-  const studentDistress = detectStudentDistress(studentText);
+  // Deterministic pre-LLM distress gate (cannot be overridden by character LLM)
+  const studentDistress = detectStudentDistress(
+    studentText,
+    session.state.studentStressCount
+  );
+  if (studentDistress.mildStressMention) {
+    session.state = {
+      ...session.state,
+      studentStressCount: session.state.studentStressCount + 1,
+    };
+  }
+
   if (studentDistress.detected) {
     const systemEntry: TranscriptEntry = {
       id: crypto.randomUUID(),
@@ -148,7 +159,6 @@ async function handleTurn(request: Request, env: Env): Promise<Response> {
     session.state = { ...session.state, distress: true };
     session.transcript = [...session.transcript, studentEntry, systemEntry];
     session.turnCount += 1;
-    saveSession(session);
 
     const payload: TurnResponse = {
       session,
@@ -172,14 +182,14 @@ async function handleTurn(request: Request, env: Env): Promise<Response> {
     return jsonResponse(payload);
   }
 
-  // B. Conversation LLM (1 main call per turn)
+  // Conversation LLM (1 main call per turn)
   const messages = buildMargaretMessages(session, studentText);
   const mainRes = await chatCompletion(env, messages, {
     temperature: 0.7,
     maxCompletionTokens: 180,
   });
 
-  // D. Response verification (Layer 1 rules + conditional Layer 2 + max 1 correction)
+  // Two-layer verification + max 1 corrective call
   const verificationResult = await verifyAndCorrectTurn(
     env,
     session,
@@ -190,7 +200,6 @@ async function handleTurn(request: Request, env: Env): Promise<Response> {
   const turnUsage = addTokenUsage(mainRes.usage, verificationResult.extraUsage);
   const nextState = applyStateUpdate(session.state, verificationResult.output);
 
-  // Check severe sustained roleplay distress escalation after repeated forceful coercion
   const repeatedForcefulEscalation =
     session.state.distress &&
     nextState.distress &&
@@ -227,9 +236,7 @@ async function handleTurn(request: Request, env: Env): Promise<Response> {
     });
   }
 
-  saveSession(session);
-
-  // F. Text-to-speech (non-fatal: never lose transcript or state on TTS error)
+  // Text-to-speech (non-fatal: never lose transcript or state on TTS error)
   let audioBase64: string | null = null;
   let audioMimeType: string | null = null;
   let ttsError: string | null = null;
@@ -275,6 +282,46 @@ async function handleTts(request: Request, env: Env): Promise<Response> {
   });
 }
 
+function clamp100(val: unknown, fallback = 50): number {
+  if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(val)));
+}
+
+function normalizeDimension(raw: unknown): FeedbackDimension {
+  const d = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  return {
+    score: clamp100(d.score),
+    explanation:
+      typeof d.explanation === "string" && d.explanation.trim()
+        ? d.explanation.trim()
+        : "Evaluated directly from recorded conversation turns.",
+    excerpts: Array.isArray(d.excerpts)
+      ? d.excerpts.filter((e): e is string => typeof e === "string" && e.trim().length > 0).slice(0, 3)
+      : [],
+    improvement:
+      typeof d.improvement === "string" && d.improvement.trim()
+        ? d.improvement.trim()
+        : "Continue practicing gentle, open-ended questions.",
+  };
+}
+
+function normalizeMoments(raw: unknown): KeyConversationMoment[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((m): m is Record<string, unknown> => Boolean(m) && typeof m === "object")
+    .slice(0, 3)
+    .map((m) => ({
+      excerpt: typeof m.excerpt === "string" ? m.excerpt.trim() : "",
+      what_went_well:
+        typeof m.what_went_well === "string" ? m.what_went_well.trim() : "",
+      missed_opportunity:
+        typeof m.missed_opportunity === "string" ? m.missed_opportunity.trim() : "",
+      better_response:
+        typeof m.better_response === "string" ? m.better_response.trim() : "",
+    }))
+    .filter((m) => m.excerpt || m.what_went_well || m.missed_opportunity);
+}
+
 async function handleFeedback(request: Request, env: Env): Promise<Response> {
   const body = (await request.json()) as {
     sessionId?: string;
@@ -284,26 +331,20 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
   const studentEntries = session.transcript.filter((t) => t.speaker === "student");
 
   if (studentEntries.length === 0) {
+    const emptyDim: FeedbackDimension = {
+      score: 0,
+      explanation: "No student statements were recorded during this session.",
+      excerpts: [],
+      improvement: "Speak with Margaret for at least one turn before ending the session.",
+    };
     const emptyFeedback: SimulationFeedback = {
       overall_score: 0,
-      communication: {
-        score: 0,
-        summary: "No student statements were recorded during this session.",
-        evidence: [],
-      },
-      consent: {
-        score: 0,
-        summary: "No student statements were recorded to evaluate consent.",
-        evidence: [],
-      },
-      dignity: {
-        score: 0,
-        summary: "No student statements were recorded to evaluate dignity.",
-        evidence: [],
-      },
-      strengths: [],
-      improvements: ["Complete at least one spoken turn with Margaret to receive feedback."],
-      evidence_quotes: [],
+      empathy: emptyDim,
+      active_listening: emptyDim,
+      consent: emptyDim,
+      dignity: emptyDim,
+      communication: emptyDim,
+      key_moments: [],
       note: session.terminationReason || "Ended before any student dialogue occurred.",
       usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
     };
@@ -313,7 +354,7 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
   const messages = buildFeedbackMessages(session.transcript, session.terminationReason);
   const llmRes = await chatCompletion(env, messages, {
     temperature: 0.2,
-    maxCompletionTokens: 700,
+    maxCompletionTokens: 1100,
   });
 
   const jsonText = extractJsonObject(llmRes.content);
@@ -321,46 +362,38 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
     return jsonResponse({ error: "Failed to parse feedback JSON from model." }, 502);
   }
 
-  let parsed: Partial<SimulationFeedback>;
+  let parsed: Record<string, unknown>;
   try {
-    parsed = JSON.parse(jsonText) as Partial<SimulationFeedback>;
+    parsed = JSON.parse(jsonText) as Record<string, unknown>;
   } catch {
     return jsonResponse({ error: "Model returned malformed feedback JSON. Please try again." }, 502);
   }
-  const clampScore = (val: unknown) =>
-    typeof val === "number" && Number.isFinite(val)
-      ? Math.max(1, Math.min(10, Math.round(val)))
-      : 5;
 
-  const normalizeCategory = (cat: unknown) => {
-    const c = (cat && typeof cat === "object" ? cat : {}) as Record<string, unknown>;
-    return {
-      score: clampScore(c.score),
-      summary: typeof c.summary === "string" ? c.summary : "Evaluated from transcript.",
-      evidence: Array.isArray(c.evidence)
-        ? c.evidence.filter((e): e is string => typeof e === "string").slice(0, 3)
-        : [],
-    };
-  };
+  const empathy = normalizeDimension(parsed.empathy);
+  const activeListening = normalizeDimension(parsed.active_listening);
+  const consent = normalizeDimension(parsed.consent);
+  const dignity = normalizeDimension(parsed.dignity);
+  const communication = normalizeDimension(parsed.communication);
+
+  const computedAverage = Math.round(
+    (empathy.score + activeListening.score + consent.score + dignity.score + communication.score) / 5
+  );
 
   const feedback: SimulationFeedback = {
-    overall_score: clampScore(parsed.overall_score),
-    communication: normalizeCategory(parsed.communication),
-    consent: normalizeCategory(parsed.consent),
-    dignity: normalizeCategory(parsed.dignity),
-    strengths: Array.isArray(parsed.strengths)
-      ? parsed.strengths.filter((s): s is string => typeof s === "string").slice(0, 4)
-      : [],
-    improvements: Array.isArray(parsed.improvements)
-      ? parsed.improvements.filter((s): s is string => typeof s === "string").slice(0, 4)
-      : [],
-    evidence_quotes: Array.isArray(parsed.evidence_quotes)
-      ? parsed.evidence_quotes.filter((s): s is string => typeof s === "string").slice(0, 5)
-      : [],
+    overall_score:
+      typeof parsed.overall_score === "number"
+        ? clamp100(parsed.overall_score, computedAverage)
+        : computedAverage,
+    empathy,
+    active_listening: activeListening,
+    consent,
+    dignity,
+    communication,
+    key_moments: normalizeMoments(parsed.key_moments),
     note:
       typeof parsed.note === "string" && parsed.note.trim()
-        ? parsed.note
-        : session.terminationReason || "Evaluation based strictly on session transcript.",
+        ? parsed.note.trim()
+        : session.terminationReason || "Evaluation grounded strictly in session transcript.",
     usage: addTokenUsage(session.usage, llmRes.usage),
   };
 
@@ -404,7 +437,6 @@ export default {
       }
     }
 
-    // Serve static Vite assets and SPA fallback for non-API routes
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
     }

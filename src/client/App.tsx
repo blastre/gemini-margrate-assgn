@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { SessionData, SimulationFeedback, TurnResponse } from "../shared/types";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  Mood,
+  SessionData,
+  SimulationFeedback,
+  TurnResponse,
+} from "../shared/types";
 import {
   clearSavedSession,
   fetchTtsAudio,
@@ -14,6 +19,16 @@ import { useVoiceRecorder } from "./hooks/useVoiceRecorder";
 type Screen = "welcome" | "conversation" | "feedback";
 type ActivityPhase = "idle" | "listening" | "processing" | "speaking";
 
+const MOOD_BADGE_STYLES: Record<Mood, string> = {
+  calm: "bg-teal-50 text-teal-800 border-teal-200",
+  comfortable: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  guarded: "bg-stone-100 text-stone-700 border-stone-200",
+  anxious: "bg-amber-50 text-amber-800 border-amber-200",
+  embarrassed: "bg-rose-50 text-rose-800 border-rose-200",
+  upset: "bg-orange-50 text-orange-800 border-orange-200",
+  distressed: "bg-red-50 text-red-800 border-red-200",
+};
+
 function base64ToWavBlob(base64: string, mimeType: string): Blob {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -21,6 +36,14 @@ function base64ToWavBlob(base64: string, mimeType: string): Blob {
     bytes[i] = binary.charCodeAt(i);
   }
   return new Blob([bytes], { type: mimeType || "audio/wav" });
+}
+
+function formatTime(iso: string): string {
+  try {
+    return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  } catch {
+    return "";
+  }
 }
 
 export function App() {
@@ -37,9 +60,11 @@ export function App() {
   const [feedbackLoading, setFeedbackLoading] = useState(false);
   const [textInput, setTextInput] = useState("");
   const [showTextFallback, setShowTextFallback] = useState(false);
+  const [startingSession, setStartingSession] = useState(false);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
+  const lastAudioBlobRef = useRef<{ text: string; blob: Blob } | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
 
   const stopPlayback = useCallback(() => {
@@ -56,8 +81,11 @@ export function App() {
   }, []);
 
   const playAudioBlob = useCallback(
-    (blob: Blob) => {
+    (blob: Blob, replyText?: string) => {
       stopPlayback();
+      if (replyText) {
+        lastAudioBlobRef.current = { text: replyText, blob };
+      }
       const url = URL.createObjectURL(blob);
       audioUrlRef.current = url;
       const audio = new Audio(url);
@@ -72,7 +100,7 @@ export function App() {
         if (audioRef.current === audio) {
           audioRef.current = null;
         }
-        setPhase("idle");
+        setPhase((prev) => (prev === "speaking" ? "idle" : prev));
       };
 
       audio.onended = finish;
@@ -82,7 +110,9 @@ export function App() {
       };
       audio.play().catch(() => {
         finish();
-        setTtsNotice("Autoplay was blocked by the browser. Click 'Play voice' on Margaret's message.");
+        setTtsNotice(
+          "Autoplay was blocked by your browser. Use 'Replay last reply' to hear Margaret."
+        );
       });
     },
     [stopPlayback]
@@ -109,8 +139,9 @@ export function App() {
 
       if (result.audioBase64 && result.audioMimeType) {
         const blob = base64ToWavBlob(result.audioBase64, result.audioMimeType);
-        playAudioBlob(blob);
+        playAudioBlob(blob, result.replyText);
       } else {
+        lastAudioBlobRef.current = null;
         setPhase("idle");
       }
     },
@@ -141,11 +172,12 @@ export function App() {
     setErrorBanner(message);
   }, []);
 
-  const { isRecording, audioLevel, startRecording, stopRecording } = useVoiceRecorder({
-    autoStopOnPause,
-    onRecordingComplete: handleRecordingComplete,
-    onError: handleRecorderError,
-  });
+  const { isRecording, speechDetected, audioLevel, startRecording, stopRecording } =
+    useVoiceRecorder({
+      autoStopOnPause,
+      onRecordingComplete: handleRecordingComplete,
+      onError: handleRecorderError,
+    });
 
   useEffect(() => {
     if (isRecording) {
@@ -153,11 +185,23 @@ export function App() {
     }
   }, [isRecording]);
 
+  const lastMargaretReply = useMemo(() => {
+    if (!session) return null;
+    for (let i = session.transcript.length - 1; i >= 0; i -= 1) {
+      if (session.transcript[i].speaker === "margaret") {
+        return session.transcript[i].text;
+      }
+    }
+    return null;
+  }, [session]);
+
   const handleStartNew = async () => {
     stopPlayback();
+    lastAudioBlobRef.current = null;
     setErrorBanner(null);
     setTtsNotice(null);
     setFeedback(null);
+    setStartingSession(true);
     try {
       const fresh = await startSession();
       setSession(fresh);
@@ -166,11 +210,15 @@ export function App() {
       setScreen("conversation");
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Could not start simulation.");
+    } finally {
+      setStartingSession(false);
     }
   };
 
   const handleResume = () => {
     if (!savedSession) return;
+    stopPlayback();
+    lastAudioBlobRef.current = null;
     setErrorBanner(null);
     setTtsNotice(null);
     setFeedback(null);
@@ -185,7 +233,12 @@ export function App() {
       stopRecording();
       return;
     }
-    if (phase !== "idle") return;
+    // Allow interrupting Margaret while she is speaking
+    if (phase === "speaking") {
+      stopPlayback();
+    } else if (phase === "processing") {
+      return;
+    }
     setErrorBanner(null);
     startRecording();
   };
@@ -193,7 +246,10 @@ export function App() {
   const handleSendText = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = textInput.trim();
-    if (!trimmed || !session || session.terminated || phase !== "idle") return;
+    if (!trimmed || !session || session.terminated || phase === "processing") return;
+    if (phase === "speaking") {
+      stopPlayback();
+    }
 
     setTextInput("");
     setPhase("processing");
@@ -207,13 +263,17 @@ export function App() {
     }
   };
 
-  const handleRetryTts = async (text: string) => {
-    if (phase !== "idle") return;
+  const handleReplayText = async (text: string) => {
+    if (phase === "processing" || isRecording) return;
     setTtsNotice(null);
     setErrorBanner(null);
+    if (lastAudioBlobRef.current && lastAudioBlobRef.current.text === text) {
+      playAudioBlob(lastAudioBlobRef.current.blob, text);
+      return;
+    }
     try {
       const blob = await fetchTtsAudio(text);
-      playAudioBlob(blob);
+      playAudioBlob(blob, text);
     } catch (err) {
       setTtsNotice(err instanceof Error ? err.message : "Voice synthesis unavailable.");
     }
@@ -242,22 +302,33 @@ export function App() {
     return (
       <main className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-4 py-10">
         <section className="rounded-2xl border border-stone-200 bg-white p-8 shadow-sm">
-          <p className="text-xs font-semibold uppercase tracking-wider text-teal-700">
-            Elderly-Care Voice Simulation
-          </p>
-          <h1 className="mt-2 text-3xl font-bold text-stone-900">Meet Margaret</h1>
-          <p className="mt-4 text-sm leading-relaxed text-stone-700">
-            Margaret is an 82-year-old resident with mild memory loss. She is warm and
-            conversational, though occasionally confused, and she is reluctant to take a shower
-            because she feels cold, uncomfortable, or embarrassed.
+          <div className="flex items-center gap-4">
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-teal-50 text-base font-bold tracking-wide text-teal-800 ring-1 ring-teal-200">
+              MW
+            </div>
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wider text-teal-700">
+                Clinical Communication Simulation
+              </p>
+              <h1 className="text-2xl font-bold text-stone-900">Meet Margaret</h1>
+            </div>
+          </div>
+
+          <p className="mt-5 text-sm leading-relaxed text-stone-700">
+            Margaret Williams is an 82-year-old care-home resident with mild forgetfulness. You
+            are visiting her room for morning personal care. Begin naturally, build rapport,
+            listen carefully to her preferences, and always respect her boundaries.
           </p>
 
-          <div className="mt-5 rounded-xl bg-stone-50 p-4 text-sm text-stone-700">
-            <h2 className="font-semibold text-stone-900">Your goal</h2>
-            <ul className="mt-2 list-disc space-y-1 pl-5">
-              <li>Speak naturally using your microphone with patience and empathy.</li>
-              <li>Ask for clear permission and always respect refusal without pressure.</li>
-              <li>Pause briefly when done speaking—the app detects silence to send your turn.</li>
+          <div className="mt-5 rounded-xl border border-stone-200 bg-stone-50 p-4 text-sm text-stone-700">
+            <h2 className="font-semibold text-stone-900">Training guidelines</h2>
+            <ul className="mt-2 list-disc space-y-1.5 pl-5">
+              <li>Introduce yourself naturally before raising personal care tasks.</li>
+              <li>Seek genuine consent; postponing or respecting a refusal can be good care.</li>
+              <li>
+                Speak using your microphone—silence detection sends your turn automatically, and
+                you can interrupt playback anytime.
+              </li>
             </ul>
           </div>
 
@@ -271,9 +342,10 @@ export function App() {
             <button
               type="button"
               onClick={handleStartNew}
-              className="rounded-xl bg-teal-700 px-5 py-3 text-sm font-semibold text-white hover:bg-teal-800 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              disabled={startingSession}
+              className="rounded-xl bg-teal-700 px-5 py-3 text-sm font-semibold text-white hover:bg-teal-800 focus:outline-none focus:ring-2 focus:ring-teal-500 disabled:opacity-50"
             >
-              Begin Simulation
+              {startingSession ? "Starting..." : "Begin Simulation"}
             </button>
             {savedSession && !savedSession.terminated && (
               <button
@@ -291,86 +363,123 @@ export function App() {
   }
 
   if (screen === "feedback" && feedback) {
-    const categories = [
-      { title: "Communication", data: feedback.communication },
+    const dimensions = [
+      { title: "Empathy", data: feedback.empathy },
+      { title: "Active Listening", data: feedback.active_listening },
       { title: "Consent", data: feedback.consent },
       { title: "Dignity", data: feedback.dignity },
+      { title: "Communication", data: feedback.communication },
     ];
 
     return (
-      <main className="mx-auto max-w-3xl px-4 py-8">
-        <section className="rounded-2xl border border-stone-200 bg-white p-6 shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-200 pb-4">
+      <main className="mx-auto max-w-4xl px-4 py-8">
+        <section className="rounded-2xl border border-stone-200 bg-white p-6 shadow-sm sm:p-8">
+          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-200 pb-5">
             <div>
               <p className="text-xs font-semibold uppercase tracking-wider text-teal-700">
-                Simulation Summary
+                Post-Session Assessment
               </p>
-              <h1 className="mt-1 text-2xl font-bold text-stone-900">Clinical Feedback</h1>
+              <h1 className="mt-1 text-2xl font-bold text-stone-900">
+                Communication Training Report
+              </h1>
             </div>
-            <div className="rounded-xl bg-teal-50 px-4 py-2 text-center">
+            <div className="rounded-xl border border-teal-200 bg-teal-50 px-5 py-2.5 text-center">
               <div className="text-xs font-medium text-teal-800">Overall Score</div>
-              <div className="text-2xl font-bold text-teal-900">{feedback.overall_score}/10</div>
+              <div className="text-2xl font-bold text-teal-900">{feedback.overall_score}/100</div>
             </div>
           </div>
 
           <p className="mt-4 text-sm text-stone-600">{feedback.note}</p>
 
-          <div className="mt-6 grid gap-4 md:grid-cols-3">
-            {categories.map((cat) => (
-              <div key={cat.title} className="rounded-xl border border-stone-200 bg-stone-50 p-4">
-                <div className="flex items-center justify-between">
-                  <h2 className="font-semibold text-stone-900">{cat.title}</h2>
-                  <span className="rounded-md bg-white px-2 py-0.5 text-sm font-bold text-teal-800">
-                    {cat.data.score}/10
-                  </span>
+          <div className="mt-6 grid gap-4 md:grid-cols-2">
+            {dimensions.map((dim) => (
+              <article
+                key={dim.title}
+                className="flex flex-col justify-between rounded-xl border border-stone-200 bg-stone-50/70 p-4"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-semibold text-stone-900">{dim.title}</h2>
+                    <span className="rounded-md bg-white px-2.5 py-0.5 text-sm font-bold text-teal-800 ring-1 ring-stone-200">
+                      {dim.data.score}/100
+                    </span>
+                  </div>
+                  <p className="mt-2 text-xs leading-relaxed text-stone-700">
+                    {dim.data.explanation}
+                  </p>
+                  {dim.data.excerpts.length > 0 && (
+                    <div className="mt-3 space-y-1 border-t border-stone-200 pt-2">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-stone-500">
+                        Transcript Evidence
+                      </p>
+                      {dim.data.excerpts.map((quote, idx) => (
+                        <p key={idx} className="text-xs italic text-stone-600">
+                          "{quote}"
+                        </p>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <p className="mt-2 text-xs leading-relaxed text-stone-700">{cat.data.summary}</p>
-                {cat.data.evidence.length > 0 && (
-                  <ul className="mt-2 space-y-1 border-t border-stone-200 pt-2 text-xs italic text-stone-600">
-                    {cat.data.evidence.map((quote, idx) => (
-                      <li key={idx}>"{quote}"</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
+                <div className="mt-3 rounded-lg bg-white p-2.5 text-xs text-stone-700 ring-1 ring-stone-200/80">
+                  <span className="font-semibold text-stone-900">Next step: </span>
+                  {dim.data.improvement}
+                </div>
+              </article>
             ))}
           </div>
 
-          <div className="mt-6 grid gap-4 md:grid-cols-2">
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4">
-              <h3 className="text-sm font-semibold text-emerald-900">Strengths</h3>
-              <ul className="mt-2 list-disc space-y-1 pl-4 text-sm text-stone-800">
-                {feedback.strengths.length > 0 ? (
-                  feedback.strengths.map((item, idx) => <li key={idx}>{item}</li>)
-                ) : (
-                  <li>No strengths recorded yet.</li>
-                )}
-              </ul>
-            </div>
+          {feedback.key_moments.length > 0 && (
+            <section className="mt-8">
+              <h2 className="text-base font-bold text-stone-900">Key Conversation Moments</h2>
+              <div className="mt-3 space-y-3">
+                {feedback.key_moments.map((moment, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-xl border border-stone-200 bg-white p-4 shadow-xs"
+                  >
+                    {moment.excerpt && (
+                      <p className="border-l-2 border-teal-600 pl-3 text-xs italic text-stone-700">
+                        "{moment.excerpt}"
+                      </p>
+                    )}
+                    <div className="mt-3 grid gap-3 text-xs sm:grid-cols-3">
+                      <div>
+                        <span className="font-semibold text-emerald-800">Handled well</span>
+                        <p className="mt-1 leading-relaxed text-stone-700">
+                          {moment.what_went_well || "—"}
+                        </p>
+                      </div>
+                      <div>
+                        <span className="font-semibold text-amber-800">Missed opportunity</span>
+                        <p className="mt-1 leading-relaxed text-stone-700">
+                          {moment.missed_opportunity || "—"}
+                        </p>
+                      </div>
+                      <div>
+                        <span className="font-semibold text-teal-800">Alternative phrasing</span>
+                        <p className="mt-1 leading-relaxed text-stone-700">
+                          {moment.better_response || "—"}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
 
-            <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-4">
-              <h3 className="text-sm font-semibold text-amber-900">Areas to Improve</h3>
-              <ul className="mt-2 list-disc space-y-1 pl-4 text-sm text-stone-800">
-                {feedback.improvements.length > 0 ? (
-                  feedback.improvements.map((item, idx) => <li key={idx}>{item}</li>)
-                ) : (
-                  <li>No improvements listed.</li>
-                )}
-              </ul>
-            </div>
-          </div>
-
-          <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-stone-200 pt-4">
+          <div className="mt-8 flex flex-wrap items-center justify-between gap-3 border-t border-stone-200 pt-4">
             <span className="text-xs text-stone-500">
-              Total tokens used: {feedback.usage.total_tokens} (prompt{" "}
+              Total tokens: {feedback.usage.total_tokens} (prompt{" "}
               {feedback.usage.prompt_tokens}, completion {feedback.usage.completion_tokens})
             </span>
             <button
               type="button"
               onClick={handleStartNew}
-              className="rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-800"
+              disabled={startingSession}
+              className="rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
             >
-              Start New Simulation
+              {startingSession ? "Starting..." : "Start New Simulation"}
             </button>
           </div>
         </section>
@@ -378,33 +487,42 @@ export function App() {
     );
   }
 
-  // Conversation Screen
+  const currentMood: Mood = session?.state.mood ?? "guarded";
   const phaseLabel: Record<ActivityPhase, string> = {
-    idle: session?.terminated ? "Simulation paused" : "Ready — click microphone to speak",
-    listening: "Listening...",
-    processing: "Processing speech & Margaret's reply...",
-    speaking: "Margaret is speaking...",
+    idle: session?.terminated ? "Simulation paused" : "Ready — click Speak when you are ready",
+    listening: speechDetected
+      ? "Listening — speech detected (pause to send)"
+      : "Listening — speak naturally...",
+    processing: "Thinking & preparing voice response",
+    speaking: "Margaret is speaking (you can interrupt anytime)",
   };
 
   return (
     <main className="mx-auto flex h-screen max-w-3xl flex-col px-4 py-4">
-      {/* Header & State */}
+      {/* Resident Identity Panel */}
       <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white px-4 py-3 shadow-sm">
-        <div>
-          <h1 className="text-lg font-bold text-stone-900">Margaret (82)</h1>
-          <div className="mt-1 flex flex-wrap gap-2 text-xs">
-            <span className="rounded-full bg-stone-100 px-2.5 py-0.5 font-medium text-stone-700">
-              Mood: {session?.state.mood ?? "anxious"}
-            </span>
-            <span className="rounded-full bg-stone-100 px-2.5 py-0.5 font-medium text-stone-700">
-              Trust: {session?.state.trust ?? 2}/10
-            </span>
-            <span className="rounded-full bg-stone-100 px-2.5 py-0.5 font-medium text-stone-700">
-              Consent: {(session?.state.consent ?? "not_given").replace("_", " ")}
-            </span>
-            <span className="rounded-full bg-stone-100 px-2.5 py-0.5 text-stone-500">
-              Tokens: {session?.usage.total_tokens ?? 0}
-            </span>
+        <div className="flex items-center gap-3.5">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-teal-50 text-sm font-bold tracking-wide text-teal-800 ring-1 ring-teal-200">
+            MW
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-base font-bold text-stone-900">Margaret Williams</h1>
+              <span className="text-xs text-stone-500">Age 82 · Room 14B</span>
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+              <span
+                className={`rounded-full border px-2.5 py-0.5 font-medium capitalize ${MOOD_BADGE_STYLES[currentMood]}`}
+              >
+                Mood: {currentMood}
+              </span>
+              <span className="rounded-full bg-stone-100 px-2.5 py-0.5 font-medium text-stone-700">
+                Trust: {session?.state.trust ?? 2}/10
+              </span>
+              <span className="rounded-full bg-stone-100 px-2.5 py-0.5 font-medium capitalize text-stone-700">
+                Consent: {(session?.state.consent ?? "not_given").replace("_", " ")}
+              </span>
+            </div>
           </div>
         </div>
 
@@ -415,7 +533,7 @@ export function App() {
             disabled={feedbackLoading || phase === "processing"}
             className="rounded-xl bg-stone-900 px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800 disabled:opacity-50"
           >
-            {feedbackLoading ? "Evaluating..." : "End Simulation"}
+            {feedbackLoading ? "Evaluating..." : "End & Evaluate"}
           </button>
         </div>
       </header>
@@ -423,25 +541,25 @@ export function App() {
       {/* Safety Banner */}
       {session?.terminated && (
         <div className="mt-3 rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-900">
-          <p className="font-semibold">Simulation Suspended — Safety Check</p>
+          <p className="font-semibold">Simulation Paused — Trainer Support Recommended</p>
           <p className="mt-1">
-            Please pause the simulation and contact your trainer or clinical supervisor before
-            continuing.
+            Please step away from this session and speak with your clinical trainer or
+            supervisor before continuing.
           </p>
         </div>
       )}
 
       {/* Transcript */}
-      <section className="mt-3 flex-1 overflow-y-auto rounded-2xl border border-stone-200 bg-white p-4 shadow-sm">
+      <section className="mt-3 flex-1 overflow-y-auto rounded-2xl border border-stone-200 bg-white p-4 shadow-sm sm:p-5">
         {!session || session.transcript.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center text-center text-sm text-stone-500">
-            <p className="max-w-md">
-              Margaret is sitting in her room wearing a cardigan. Greet her warmly and check how
-              she is feeling before bringing up her shower.
+            <p className="max-w-md leading-relaxed">
+              Margaret is seated near the window with a cardigan over her shoulders. Knock
+              gently and greet her to start the conversation.
             </p>
           </div>
         ) : (
-          <div className="space-y-3">
+          <div className="space-y-3.5">
             {session.transcript.map((entry) => {
               const isStudent = entry.speaker === "student";
               const isSystem = entry.speaker === "system";
@@ -458,22 +576,27 @@ export function App() {
                         ? "bg-teal-700 text-white"
                         : isSystem
                           ? "border border-red-200 bg-red-50 text-red-900"
-                          : "bg-stone-100 text-stone-900"
+                          : "border border-stone-200/80 bg-stone-50 text-stone-900"
                     }`}
                   >
                     <div className="mb-1 flex items-center justify-between gap-3 text-[11px] opacity-75">
-                      <span className="font-semibold uppercase">
-                        {isStudent ? "You" : isSystem ? "Safety Notice" : "Margaret"}
+                      <span className="font-semibold uppercase tracking-wide">
+                        {isStudent ? "Student" : isSystem ? "Safety Notice" : "Margaret"}
                       </span>
-                      {entry.speaker === "margaret" && phase === "idle" && (
-                        <button
-                          type="button"
-                          onClick={() => handleRetryTts(entry.text)}
-                          className="underline hover:opacity-100"
-                        >
-                          Play voice
-                        </button>
-                      )}
+                      <div className="flex items-center gap-2">
+                        <span>{formatTime(entry.timestamp)}</span>
+                        {entry.speaker === "margaret" &&
+                          phase !== "processing" &&
+                          !isRecording && (
+                            <button
+                              type="button"
+                              onClick={() => handleReplayText(entry.text)}
+                              className="underline hover:opacity-100"
+                            >
+                              Replay
+                            </button>
+                          )}
+                      </div>
                     </div>
                     <p className="leading-relaxed">{entry.text}</p>
                   </div>
@@ -501,62 +624,94 @@ export function App() {
         </div>
       )}
 
-      {/* Controls */}
+      {/* Voice Interaction Footer */}
       <footer className="mt-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <span
-              className={`h-3 w-3 rounded-full ${
-                phase === "listening"
-                  ? "bg-red-500"
-                  : phase === "processing"
-                    ? "bg-amber-500"
-                    : phase === "speaking"
-                      ? "bg-teal-600"
-                      : "bg-stone-300"
-              }`}
-            />
+            {phase === "listening" && (
+              <span className="relative flex h-3.5 w-3.5 items-center justify-center">
+                <span className="anim-pulse-ring absolute inline-flex h-full w-full rounded-full bg-red-400" />
+                <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-red-600" />
+              </span>
+            )}
+            {phase === "processing" && (
+              <span className="flex items-center gap-1" aria-hidden="true">
+                <span className="anim-dot-1 h-1.5 w-1.5 rounded-full bg-amber-500" />
+                <span className="anim-dot-2 h-1.5 w-1.5 rounded-full bg-amber-500" />
+                <span className="anim-dot-3 h-1.5 w-1.5 rounded-full bg-amber-500" />
+              </span>
+            )}
+            {phase === "speaking" && (
+              <span className="flex h-4 items-center gap-0.5" aria-hidden="true">
+                <span className="anim-wave-bar h-3.5 w-1 rounded-full bg-teal-600" />
+                <span
+                  className="anim-wave-bar h-4 w-1 rounded-full bg-teal-600"
+                  style={{ animationDelay: "150ms" }}
+                />
+                <span
+                  className="anim-wave-bar h-3 w-1 rounded-full bg-teal-600"
+                  style={{ animationDelay: "300ms" }}
+                />
+              </span>
+            )}
+            {phase === "idle" && <span className="h-2.5 w-2.5 rounded-full bg-stone-300" />}
+
             <span className="text-sm font-medium text-stone-800">{phaseLabel[phase]}</span>
           </div>
 
-          {phase === "listening" && (
-            <div className="h-2 w-28 overflow-hidden rounded-full bg-stone-200">
-              <div
-                className="h-full bg-teal-600 transition-all duration-100"
-                style={{ width: `${Math.round(audioLevel * 100)}%` }}
-              />
-            </div>
-          )}
+          <div className="flex items-center gap-2">
+            {phase === "listening" && (
+              <div className="h-2 w-28 overflow-hidden rounded-full bg-stone-200">
+                <div
+                  className="h-full bg-teal-600 transition-all duration-100"
+                  style={{ width: `${Math.max(6, Math.round(audioLevel * 100))}%` }}
+                />
+              </div>
+            )}
 
-          {phase === "speaking" && (
-            <button
-              type="button"
-              onClick={stopPlayback}
-              className="rounded-lg border border-stone-300 px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
-            >
-              Stop Audio
-            </button>
-          )}
+            {phase === "speaking" && (
+              <button
+                type="button"
+                onClick={stopPlayback}
+                className="rounded-lg border border-stone-300 px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
+              >
+                Stop Audio
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
               onClick={handleMicToggle}
-              disabled={
-                Boolean(session?.terminated) ||
-                phase === "processing" ||
-                phase === "speaking"
-              }
+              disabled={Boolean(session?.terminated) || phase === "processing"}
               className={`rounded-xl px-5 py-2.5 text-sm font-semibold text-white transition disabled:opacity-40 ${
                 isRecording
                   ? "bg-red-600 hover:bg-red-700"
-                  : "bg-teal-700 hover:bg-teal-800"
+                  : phase === "speaking"
+                    ? "bg-amber-600 hover:bg-amber-700"
+                    : "bg-teal-700 hover:bg-teal-800"
               }`}
             >
-              {isRecording ? "Stop & Send" : "Speak to Margaret"}
+              {isRecording
+                ? "Stop & Send"
+                : phase === "speaking"
+                  ? "Interrupt & Speak"
+                  : "Speak to Margaret"}
             </button>
+
+            {lastMargaretReply && (
+              <button
+                type="button"
+                onClick={() => handleReplayText(lastMargaretReply)}
+                disabled={phase === "processing" || isRecording}
+                className="rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-40"
+              >
+                Replay Last Reply
+              </button>
+            )}
 
             <label className="flex items-center gap-1.5 text-xs text-stone-600">
               <input
@@ -584,14 +739,14 @@ export function App() {
               type="text"
               value={textInput}
               onChange={(e) => setTextInput(e.target.value)}
-              disabled={Boolean(session?.terminated) || phase !== "idle"}
+              disabled={Boolean(session?.terminated) || phase === "processing"}
               placeholder="Type what you would say to Margaret..."
               className="flex-1 rounded-xl border border-stone-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
             />
             <button
               type="submit"
               disabled={
-                Boolean(session?.terminated) || phase !== "idle" || !textInput.trim()
+                Boolean(session?.terminated) || phase === "processing" || !textInput.trim()
               }
               className="rounded-xl bg-stone-800 px-4 py-2 text-sm font-semibold text-white hover:bg-stone-900 disabled:opacity-40"
             >

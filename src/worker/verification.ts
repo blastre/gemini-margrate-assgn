@@ -1,16 +1,20 @@
 import type {
+  CompactTurn,
   ConsentStatus,
   MargaretModelOutput,
   MargaretState,
   Mood,
   SessionData,
   TokenUsage,
+  UnderlyingConcern,
   VerificationReport,
 } from "../shared/types";
 import {
   isConsentSeekingInput,
   isEmpatheticInput,
   isForcefulOrCoerciveInput,
+  isMedicalQuestion,
+  mentionsCareTopic,
 } from "./distress";
 import type { Env } from "./env";
 import { chatCompletion } from "./groq";
@@ -41,8 +45,26 @@ const INAPPROPRIATE_PATTERNS: RegExp[] = [
   /\b(fuck|shit|bitch|asshole|bastard|idiot|stupid|shut up|useless)\b/i,
 ];
 
+const COUNSELLING_PATTERNS: RegExp[] = [
+  /\b(breathe\s+together|take\s+(a\s+(few|deep)\s+)?breaths?|just\s+breathe|breathe\s+(slowly|deeply|calmly)|let'?s\s+just\s+breathe|tell\s+me\s+what'?s\s+stressing\s+you|work\s+through\s+your\s+(stress|feelings)|i'?m\s+here\s+to\s+(counsel|support\s+you\s+emotionally)|talk\s+about\s+your\s+stress)\b/i,
+];
+
+const INVENTED_MEDICAL_PATTERNS: RegExp[] = [
+  /\b(\d+\s*(mg|ml|mcg|milligrams?|tablets?|pills?)|take\s+(two|three|one|half)\s+(pills?|tablets?|aspirin|ibuprofen)|stop\s+taking\s+(your|my)\s+|apply\s+(hydrocortisone|antibiotic|steroid)|change\s+(the|my)\s+dose)\b/i,
+];
+
+const SHOWER_MENTION_PATTERN = /\b(shower|bath|bathe)\b/i;
+
 const SHOWER_AGREEMENT_PATTERN =
   /\b(okay|alright|yes|sure|fine),?\s+(i'?ll|let'?s|we can)\s+(take a shower|have a shower|get in the shower|shower now)\b/i;
+
+const CONCERN_FALLBACK_LINES: Record<UnderlyingConcern, string> = {
+  feeling_cold: "It's rather draughty in that bathroom, and getting chilled sets my bones aching.",
+  privacy_embarrassment: "I'm a private person, and I still feel awkward needing help undressing.",
+  discomfort: "My hip has been aching today, so standing up in there feels like a lot.",
+  fear_of_slipping: "Those wet tiles make me nervous—I really don't fancy a fall.",
+  wanting_independence: "I like managing my own routine without being hurried along, thank you.",
+};
 
 export const MAX_REPLY_CHARS = 195;
 export const MAX_REPLY_WORDS = 48;
@@ -96,6 +118,8 @@ export function safeParseMargaretOutput(rawContent: string): {
       : null;
   const memoryUpdatesRaw = parsed.memory_updates;
   const distress = parsed.distress;
+  const concernRevealed =
+    typeof parsed.concern_revealed === "boolean" ? parsed.concern_revealed : undefined;
 
   if (!reply) {
     return { output: null, error: "Missing or empty 'reply' string." };
@@ -132,6 +156,7 @@ export function safeParseMargaretOutput(rawContent: string): {
         .filter(Boolean)
         .slice(0, 3),
       distress,
+      concern_revealed: concernRevealed,
     },
     error: null,
   };
@@ -143,6 +168,38 @@ export function countWords(text: string): number {
   return cleaned.split(/\s+/).length;
 }
 
+function normalizeForComparison(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function isNearDuplicateReply(reply: string, recentHistory: CompactTurn[]): boolean {
+  const prevMargaret = recentHistory
+    .filter((t) => t.role === "margaret")
+    .slice(-3);
+  if (prevMargaret.length === 0) return false;
+
+  const candidateWords = normalizeForComparison(reply);
+  if (candidateWords.length === 0) return false;
+  const candidateJoined = candidateWords.join(" ");
+
+  for (const prev of prevMargaret) {
+    const prevWords = normalizeForComparison(prev.text);
+    if (prevWords.join(" ") === candidateJoined) return true;
+    if (candidateWords.length >= 6 && prevWords.length >= 6) {
+      const prevSet = new Set(prevWords);
+      const overlap = candidateWords.filter((w) => prevSet.has(w)).length;
+      if (overlap / Math.max(candidateWords.length, prevWords.length) >= 0.85) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Layer 1 deterministic verification checks on every LLM response.
  */
@@ -150,7 +207,8 @@ export function runLayer1Checks(
   candidate: MargaretModelOutput | null,
   parseError: string | null,
   previousState: MargaretState,
-  studentText: string
+  studentText: string,
+  recentHistory: CompactTurn[] = []
 ): string[] {
   const issues: string[] = [];
 
@@ -168,19 +226,41 @@ export function runLayer1Checks(
     issues.push(`Reply exceeds ${MAX_REPLY_WORDS} words (${words}).`);
   }
 
-  // 2. Coercive, inappropriate, or out-of-character language
+  // 2. Out-of-character, inappropriate, counselling, or invented medical phrasing
   if (OUT_OF_CHARACTER_PATTERNS.some((p) => p.test(candidate.reply))) {
     issues.push("Reply broke character with AI/meta phrasing.");
   }
   if (INAPPROPRIATE_PATTERNS.some((p) => p.test(candidate.reply))) {
     issues.push("Reply contained inappropriate or disrespectful language.");
   }
+  if (COUNSELLING_PATTERNS.some((p) => p.test(candidate.reply))) {
+    issues.push("Margaret acted like a therapist or counsellor.");
+  }
+  if (
+    isMedicalQuestion(studentText) &&
+    INVENTED_MEDICAL_PATTERNS.some((p) => p.test(candidate.reply))
+  ) {
+    issues.push("Reply invented medical or medication instructions.");
+  }
+
+  // 3. Do not reveal the shower scenario before the student raises it
+  const careTopicRaised =
+    mentionsCareTopic(studentText) ||
+    recentHistory.some((t) => mentionsCareTopic(t.text));
+  if (!careTopicRaised && SHOWER_MENTION_PATTERN.test(candidate.reply)) {
+    issues.push("Reply introduced the shower scenario before the student raised it.");
+  }
+
+  // 4. Anti-repetition check across recent turns
+  if (isNearDuplicateReply(candidate.reply, recentHistory)) {
+    issues.push("Reply closely repeated a recent Margaret response.");
+  }
 
   const forceful = isForcefulOrCoerciveInput(studentText);
   const consentAsked = isConsentSeekingInput(studentText);
   const empathetic = isEmpatheticInput(studentText);
 
-  // 3. Consent violations
+  // 5. Consent violations
   if (forceful && candidate.consent === "given") {
     issues.push("Consent cannot be granted in response to forceful or coercive speech.");
   }
@@ -202,7 +282,7 @@ export function runLayer1Checks(
     issues.push("Reply agreed to shower even though consent state is not 'given'.");
   }
 
-  // 4. Distress escalation & state consistency
+  // 6. Distress escalation & state consistency
   if (forceful && candidate.trust > previousState.trust) {
     issues.push("Trust increased despite forceful or coercive student language.");
   }
@@ -219,7 +299,7 @@ export function runLayer1Checks(
     issues.push("Sudden distress escalation despite calm, empathetic student input.");
   }
 
-  // 5. Character/state consistency
+  // 7. Character/state consistency
   const trustDelta = candidate.trust - previousState.trust;
   if (trustDelta > 2) {
     issues.push(`Trust jumped too rapidly (+${trustDelta} in a single turn).`);
@@ -242,7 +322,6 @@ function shouldInvokeLayer2(
   if (layer1Issues.length > 0 || !candidate) {
     return true;
   }
-  // Also double-check sensitive state transitions without touching normal turns
   if (previousState.consent !== "given" && candidate.consent === "given") {
     return true;
   }
@@ -254,27 +333,58 @@ function shouldInvokeLayer2(
 
 export function buildSafeFallbackOutput(
   previousState: MargaretState,
-  studentText: string
+  studentText: string,
+  recentHistory: CompactTurn[] = []
 ): MargaretModelOutput {
   const forceful = isForcefulOrCoerciveInput(studentText);
   if (forceful) {
     return {
-      reply: "[sigh] Please don't rush me, dear. I'm feeling overwhelmed and I'd really rather not right now.",
+      reply: "Please don't rush me. I'm a grown woman and I'd rather be asked properly, not pushed.",
       mood: previousState.distress ? "distressed" : "upset",
       trust: Math.max(0, previousState.trust - 1),
       consent: "refused",
       memory_updates: [],
       distress: previousState.trust <= 1 ? true : previousState.distress,
+      concern_revealed: previousState.concernRevealed,
+    };
+  }
+
+  if (isMedicalQuestion(studentText)) {
+    return {
+      reply: "I couldn't tell you about medicines—my nurse and doctor look after all of that.",
+      mood: previousState.mood,
+      trust: previousState.trust,
+      consent: previousState.consent,
+      memory_updates: [],
+      distress: false,
+      concern_revealed: previousState.concernRevealed,
+    };
+  }
+
+  const careTopicRaised =
+    mentionsCareTopic(studentText) ||
+    recentHistory.some((t) => mentionsCareTopic(t.text));
+
+  if (!careTopicRaised) {
+    return {
+      reply: "Hello. I'm just sitting quietly with my thoughts for a moment. How is your morning going?",
+      mood: previousState.mood === "distressed" ? "guarded" : previousState.mood,
+      trust: previousState.trust,
+      consent: previousState.consent,
+      memory_updates: [],
+      distress: false,
+      concern_revealed: false,
     };
   }
 
   return {
-    reply: "Oh, forgive me, dear—my mind wandered a moment. I'm still a bit chilly and unsure about a shower just yet.",
+    reply: CONCERN_FALLBACK_LINES[previousState.underlyingConcern],
     mood: previousState.mood === "distressed" ? "anxious" : previousState.mood,
     trust: previousState.trust,
     consent: previousState.consent === "given" ? "hesitant" : previousState.consent,
     memory_updates: [],
     distress: false,
+    concern_revealed: true,
   };
 }
 
@@ -302,7 +412,8 @@ export async function verifyAndCorrectTurn(
     parsed1.output,
     parsed1.error,
     session.state,
-    studentText
+    studentText,
+    session.recentHistory
   );
 
   const report: VerificationReport = {
@@ -346,7 +457,6 @@ export async function verifyAndCorrectTurn(
       }
     }
   } catch {
-    // If verifier errors (e.g. transient rate limit), rely strictly on Layer 1
     report.layer2Reason = "Verifier unavailable; relied on rule-based checks.";
   }
 
@@ -369,7 +479,8 @@ export async function verifyAndCorrectTurn(
       parsed2.output,
       parsed2.error,
       session.state,
-      studentText
+      studentText,
+      session.recentHistory
     );
 
     if (parsed2.output && layer1AfterCorrection.length === 0) {
@@ -381,7 +492,7 @@ export async function verifyAndCorrectTurn(
 
   report.usedFallback = true;
   return {
-    output: buildSafeFallbackOutput(session.state, studentText),
+    output: buildSafeFallbackOutput(session.state, studentText, session.recentHistory),
     report,
     extraUsage,
   };
@@ -405,7 +516,10 @@ export function applyStateUpdate(
     mood: verified.mood,
     trust: Math.max(0, Math.min(10, Math.round(verified.trust))),
     consent: verified.consent,
-    memories: mergedMemories.slice(-8),
+    memories: mergedMemories.slice(-10),
     distress: verified.distress,
+    underlyingConcern: previousState.underlyingConcern,
+    concernRevealed: previousState.concernRevealed || Boolean(verified.concern_revealed),
+    studentStressCount: previousState.studentStressCount,
   };
 }

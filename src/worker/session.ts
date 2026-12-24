@@ -1,26 +1,81 @@
 import type {
   CompactTurn,
+  ConsentStatus,
   MargaretState,
+  Mood,
   SessionData,
   TranscriptEntry,
+  UnderlyingConcern,
 } from "../shared/types";
 
-const MAX_IN_MEMORY_SESSIONS = 200;
-const sessionStore = new Map<string, SessionData>();
+const STARTING_MOODS: readonly Mood[] = ["guarded", "anxious", "calm"];
+
+const UNDERLYING_CONCERNS: readonly UnderlyingConcern[] = [
+  "feeling_cold",
+  "privacy_embarrassment",
+  "discomfort",
+  "fear_of_slipping",
+  "wanting_independence",
+];
+
+const PERSONAL_MEMORY_POOL: readonly string[] = [
+  "Enjoys tending to yellow roses in the courtyard",
+  "Grandson Leo visits on Sunday afternoons",
+  "Prefers Earl Grey tea in her blue mug",
+  "Used to teach piano to neighbourhood children",
+  "Dislikes being called 'sweetie' or spoken to like a child",
+];
+
+const VALID_MOODS: ReadonlySet<Mood> = new Set([
+  "anxious",
+  "guarded",
+  "calm",
+  "embarrassed",
+  "comfortable",
+  "upset",
+  "distressed",
+]);
+
+const VALID_CONSENTS: ReadonlySet<ConsentStatus> = new Set([
+  "not_given",
+  "hesitant",
+  "given",
+  "refused",
+]);
+
+const VALID_CONCERNS: ReadonlySet<UnderlyingConcern> = new Set(UNDERLYING_CONCERNS);
+
+function pickRandomIndex(length: number): number {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return arr[0] % length;
+}
+
+function pickInitialMemories(): string[] {
+  const firstIdx = pickRandomIndex(PERSONAL_MEMORY_POOL.length);
+  const secondIdx = (firstIdx + 1 + pickRandomIndex(PERSONAL_MEMORY_POOL.length - 1)) % PERSONAL_MEMORY_POOL.length;
+  return [PERSONAL_MEMORY_POOL[firstIdx], PERSONAL_MEMORY_POOL[secondIdx]];
+}
 
 export function createInitialMargaretState(): MargaretState {
+  const startingMood = STARTING_MOODS[pickRandomIndex(STARTING_MOODS.length)];
+  const startingTrust = startingMood === "calm" ? 3 : 2;
+
   return {
-    mood: "anxious",
-    trust: 2,
+    mood: startingMood,
+    trust: startingTrust,
     consent: "not_given",
-    memories: [],
+    memories: pickInitialMemories(),
     distress: false,
+    underlyingConcern: UNDERLYING_CONCERNS[pickRandomIndex(UNDERLYING_CONCERNS.length)],
+    concernRevealed: false,
+    studentStressCount: 0,
   };
 }
 
 export function createSession(sessionId?: string): SessionData {
   const id = sessionId?.trim() || crypto.randomUUID();
-  const session: SessionData = {
+  return {
     sessionId: id,
     state: createInitialMargaretState(),
     recentHistory: [],
@@ -30,16 +85,6 @@ export function createSession(sessionId?: string): SessionData {
     usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
     turnCount: 0,
   };
-  saveSession(session);
-  return session;
-}
-
-export function saveSession(session: SessionData): void {
-  if (sessionStore.size >= MAX_IN_MEMORY_SESSIONS && !sessionStore.has(session.sessionId)) {
-    const oldestKey = sessionStore.keys().next().value;
-    if (oldestKey) sessionStore.delete(oldestKey);
-  }
-  sessionStore.set(session.sessionId, session);
 }
 
 function isValidTranscriptEntry(entry: unknown): entry is TranscriptEntry {
@@ -62,20 +107,34 @@ function sanitizeIncomingSession(raw: unknown): SessionData | null {
   if (!st || typeof st !== "object") return null;
 
   const base = createInitialMargaretState();
+  const moodCandidate = typeof st.mood === "string" ? (st.mood as Mood) : base.mood;
+  const consentCandidate =
+    typeof st.consent === "string" ? (st.consent as ConsentStatus) : base.consent;
+  const concernCandidate =
+    typeof st.underlyingConcern === "string"
+      ? (st.underlyingConcern as UnderlyingConcern)
+      : base.underlyingConcern;
+
   const state: MargaretState = {
-    mood: typeof st.mood === "string" ? (st.mood as MargaretState["mood"]) : base.mood,
+    mood: VALID_MOODS.has(moodCandidate) ? moodCandidate : base.mood,
     trust:
       typeof st.trust === "number" && Number.isFinite(st.trust)
         ? Math.max(0, Math.min(10, Math.round(st.trust)))
         : base.trust,
-    consent:
-      typeof st.consent === "string"
-        ? (st.consent as MargaretState["consent"])
-        : base.consent,
+    consent: VALID_CONSENTS.has(consentCandidate) ? consentCandidate : base.consent,
     memories: Array.isArray(st.memories)
-      ? st.memories.filter((m): m is string => typeof m === "string").slice(-8)
-      : [],
+      ? st.memories.filter((m): m is string => typeof m === "string").slice(-10)
+      : base.memories,
     distress: typeof st.distress === "boolean" ? st.distress : false,
+    underlyingConcern: VALID_CONCERNS.has(concernCandidate)
+      ? concernCandidate
+      : base.underlyingConcern,
+    concernRevealed:
+      typeof st.concernRevealed === "boolean" ? st.concernRevealed : false,
+    studentStressCount:
+      typeof st.studentStressCount === "number" && Number.isFinite(st.studentStressCount)
+        ? Math.max(0, Math.floor(st.studentStressCount))
+        : 0,
   };
 
   const recentHistory: CompactTurn[] = Array.isArray(obj.recentHistory)
@@ -116,21 +175,15 @@ function sanitizeIncomingSession(raw: unknown): SessionData | null {
 }
 
 /**
- * Resolves session from Worker memory or validated client snapshot (for multi-isolate persistence).
+ * Resolves session purely from the validated request snapshot (stateless across Worker isolates).
+ * Creates a fresh session if no valid snapshot is provided.
  */
 export function resolveSession(
   sessionId?: string | null,
   clientSnapshot?: unknown
 ): SessionData {
-  const fromMemory = sessionId ? sessionStore.get(sessionId) : undefined;
   const fromClient = sanitizeIncomingSession(clientSnapshot);
-
-  if (fromMemory && fromClient) {
-    return fromMemory.turnCount >= fromClient.turnCount ? fromMemory : fromClient;
-  }
-  if (fromMemory) return fromMemory;
   if (fromClient) {
-    saveSession(fromClient);
     return fromClient;
   }
   return createSession(sessionId ?? undefined);
