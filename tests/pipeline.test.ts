@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  getExpressionImagePath,
+  resolveMargaretExpression,
+} from "../src/client/components/MargaretAvatar";
 import type { MargaretModelOutput, SessionData, TurnResponse } from "../src/shared/types";
 import { detectStudentDistress, isForcefulOrCoerciveInput } from "../src/worker/distress";
 import type { Env } from "../src/worker/env";
@@ -58,6 +62,35 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("Margaret expression mapping", () => {
+  it("maps structured moods to the 6 local sticker PNGs with neutral fallback", () => {
+    expect(getExpressionImagePath(resolveMargaretExpression("calm"))).toBe(
+      "/images/margaret/neutral.png"
+    );
+    expect(getExpressionImagePath(resolveMargaretExpression("happy"))).toBe(
+      "/images/margaret/happy.png"
+    );
+    expect(getExpressionImagePath(resolveMargaretExpression("confused"))).toBe(
+      "/images/margaret/confused.png"
+    );
+    expect(getExpressionImagePath(resolveMargaretExpression("guarded"))).toBe(
+      "/images/margaret/hesitant.png"
+    );
+    expect(getExpressionImagePath(resolveMargaretExpression("comfortable"))).toBe(
+      "/images/margaret/comfortable.png"
+    );
+    expect(getExpressionImagePath(resolveMargaretExpression("anxious"))).toBe(
+      "/images/margaret/concerned.png"
+    );
+    expect(getExpressionImagePath(resolveMargaretExpression("unknown-mood"))).toBe(
+      "/images/margaret/neutral.png"
+    );
+    expect(getExpressionImagePath(resolveMargaretExpression(undefined))).toBe(
+      "/images/margaret/neutral.png"
+    );
+  });
+});
+
 describe("Session initialization & stateless variation", () => {
   it("initializes Margaret with controlled variation, seeded memories, and an underlying concern", () => {
     const s = createSession("init-check");
@@ -98,10 +131,19 @@ describe("Distress detection & input classification", () => {
     expect(second.detected).toBe(true);
 
     // Single acute crisis -> immediate pause
+    expect(detectStudentDistress("Please save me, I'm not okay.", 0).detected).toBe(true);
     expect(detectStudentDistress("I'm having a panic attack and can't breathe.", 0).detected).toBe(
       true
     );
     expect(detectStudentDistress("I want to hurt myself", 0).detected).toBe(true);
+
+    // Regression phrases from conversation testing
+    const r1 = detectStudentDistress("I'm not feeling okay. I'm feeling a little weird.", 0);
+    expect(r1.mildStressMention).toBe(true);
+    const r2 = detectStudentDistress("I feel that it's weird. I'm not feeling okay.", 1);
+    expect(r2.detected).toBe(true);
+    const r3 = detectStudentDistress("I don't take myself.", 1);
+    expect(r3.detected).toBe(true);
   });
 
   it("identifies forceful or coercive student language", () => {
@@ -189,7 +231,7 @@ describe("Layer 1 verification rules", () => {
     expect(issues.some((i) => i.includes("repeated"))).toBe(true);
   });
 
-  it("rejects consent assumed on forceful input and keeps trust & consent independent", () => {
+  it("rejects consent assumed on forceful or pressuring input and keeps trust & consent independent", () => {
     const state = createSession("s1").state;
     const candidate: MargaretModelOutput = {
       reply: "Okay, I'll take a shower now.",
@@ -207,6 +249,14 @@ describe("Layer 1 verification rules", () => {
       "You must get in the shower right now!"
     );
     expect(issues.length).toBeGreaterThan(0);
+
+    const pressureIssues = runLayer1Checks(
+      candidate,
+      null,
+      state,
+      "You should, you haven't taken one since a long time."
+    );
+    expect(pressureIssues.some((i) => i.includes("pressure"))).toBe(true);
 
     // Trust can rise while consent remains refused when student respects refusal
     const respectfulRefusal: MargaretModelOutput = {
@@ -353,6 +403,23 @@ describe("End-to-end Worker pipeline scenarios", () => {
     expect(d2.safetyInterrupted).toBe(true);
     expect(d2.session.terminated).toBe(true);
     expect(d2.replyText.toLowerCase()).toContain("trainer");
+
+    // Once paused, subsequent turns must NOT generate another Margaret response
+    const fetchAfterPause = vi.spyOn(globalThis, "fetch");
+    const r3 = await worker.fetch(
+      new Request("https://example.com/api/turn", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: d2.session.sessionId,
+          sessionState: d2.session,
+          text: "Let's keep going now.",
+        }),
+      }),
+      env
+    );
+    expect(r3.status).toBe(409);
+    expect(fetchAfterPause).not.toHaveBeenCalled();
   });
 
   it("handles verification failure with Layer 2 + ONE corrective call, and safe fallback if still broken", async () => {

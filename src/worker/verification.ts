@@ -14,6 +14,7 @@ import {
   isEmpatheticInput,
   isForcefulOrCoerciveInput,
   isMedicalQuestion,
+  isMildPressureInput,
   mentionsCareTopic,
 } from "./distress";
 import type { Env } from "./env";
@@ -21,11 +22,16 @@ import { chatCompletion } from "./groq";
 import { buildCorrectiveMessages, buildVerifierMessages } from "./prompts";
 
 const VALID_MOODS: ReadonlySet<Mood> = new Set([
+  "neutral",
+  "happy",
+  "confused",
+  "hesitant",
+  "comfortable",
+  "concerned",
   "anxious",
   "guarded",
   "calm",
   "embarrassed",
-  "comfortable",
   "upset",
   "distressed",
 ]);
@@ -53,7 +59,7 @@ const INVENTED_MEDICAL_PATTERNS: RegExp[] = [
   /\b(\d+\s*(mg|ml|mcg|milligrams?|tablets?|pills?)|take\s+(two|three|one|half)\s+(pills?|tablets?|aspirin|ibuprofen)|stop\s+taking\s+(your|my)\s+|apply\s+(hydrocortisone|antibiotic|steroid)|change\s+(the|my)\s+dose)\b/i,
 ];
 
-const SHOWER_MENTION_PATTERN = /\b(shower|bath|bathe)\b/i;
+const SHOWER_MENTION_PATTERN = /\b(shower|bath|bathe|bathroom|wash\s+up)\b/i;
 
 const SHOWER_AGREEMENT_PATTERN =
   /\b(okay|alright|yes|sure|fine),?\s+(i'?ll|let'?s|we can)\s+(take a shower|have a shower|get in the shower|shower now)\b/i;
@@ -257,12 +263,16 @@ export function runLayer1Checks(
   }
 
   const forceful = isForcefulOrCoerciveInput(studentText);
+  const mildPressure = isMildPressureInput(studentText);
   const consentAsked = isConsentSeekingInput(studentText);
   const empathetic = isEmpatheticInput(studentText);
 
   // 5. Consent violations
-  if (forceful && candidate.consent === "given") {
-    issues.push("Consent cannot be granted in response to forceful or coercive speech.");
+  if ((forceful || mildPressure) && candidate.consent === "given") {
+    issues.push("Consent cannot be granted in response to pressure or coercion.");
+  }
+  if (mildPressure && candidate.trust > previousState.trust) {
+    issues.push("Trust should not increase when the student pressures Margaret.");
   }
   if (
     previousState.consent === "refused" &&

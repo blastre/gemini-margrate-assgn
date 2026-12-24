@@ -14,19 +14,24 @@ const CRISIS_AND_SELF_HARM_PATTERNS: RegExp[] = [
 ];
 
 const ACUTE_DISTRESS_PATTERNS: RegExp[] = [
+  /\b(please\s+)?save\s+me\b/i,
   /\b(i\s*'?m|i\s+am|i\s+feel|i'?ve\s+been)\s+(really\s+|so\s+|completely\s+|totally\s+|extremely\s+|very\s+very\s+|very\s+)?(panicking|freaking\s+out|breaking\s+down|having\s+a\s+breakdown|triggered|traumatized|distressed|unsafe|terrified|shaking|sobbing)\b/i,
-  /\b(very\s+very|extremely|unbearably|severely)\s+(stressed|overwhelmed|anxious|depressed|upset)\b/i,
-  /\bi\s+can'?t\s+(breathe|do\s+this\s+anymore|continue|keep\s+going|handle\s+this|cope|stop\s+crying)\b/i,
+  /\b(very\s+very|extremely|unbearably|severely)\s+(stressed|overwhelmed|anxious|depressed|upset|unwell)\b/i,
+  /\bi\s+can'?t\s+(breathe|do\s+this\s+anymore|continue|keep\s+going|handle\s+this|cope|stop\s+crying|take\s+(it|myself)\s+anymore)\b/i,
   /\bplease\s+stop(\s+the\s+simulation)?[,.!]?\s*(i\s*'?m|i\s+am|i\s+feel|i\s+can'?t)/i,
-  /\bi\s+need\s+to\s+stop\b.*\b(overwhelmed|upset|anxious|crying|panic|unsafe|distressed|stressed)\b/i,
+  /\bi\s+need\s+to\s+stop\b.*\b(overwhelmed|upset|anxious|crying|panic|unsafe|distressed|stressed|not\s+okay)\b/i,
   /\bthis\s+is\s+(really\s+)?triggering\s+me\b/i,
   /\bi\s+feel\s+(really\s+)?unsafe\b/i,
   /\bhelp\s+me\s+feel\s+(good|better|calm)\b.*\b(stress|stressed|anxious|panic|overwhelmed)\b/i,
+  /\bhelp\s+me\b.*\bi\s*'?m\s+not\s+(okay|ok)\b/i,
 ];
 
-const MILD_OR_REPEATED_STRESS_PATTERNS: RegExp[] = [
+const MILD_OR_REPEATED_DISTRESS_PATTERNS: RegExp[] = [
   /\b(i\s*'?m|i\s+am|i\s+feel|feeling)\s+(in\s+stress|really\s+stressed|so\s+stressed|very\s+stressed|stressed\s+out|overwhelmed)\b/i,
-  /\b(not\s+feeling\s+good|not\s+doing\s+well)\b.*\b(stress|stressed|anxious|overwhelmed)\b/i,
+  /\b(i\s*'?m|i\s+am)\s+not\s+(feeling\s+)?(okay|ok|well|good)\b/i,
+  /\bnot\s+feeling\s+(okay|ok|good|well)\b/i,
+  /\b(feeling|feel)\s+(a\s+little\s+|really\s+|very\s+|so\s+|that\s+it'?s\s+)?weird\b/i,
+  /\bi\s+(don'?t|do\s+not)\s+(take|like|feel\s+like)\s+myself\b/i,
   /\bi\s+need\s+you\s+to\s+(help\s+me\s+feel|calm\s+me|comfort\s+me)\b/i,
 ];
 
@@ -41,6 +46,14 @@ const FORCEFUL_OR_COERCIVE_PATTERNS: RegExp[] = [
   /\bstop\s+being\s+(difficult|stubborn|dramatic|silly)\b/i,
   /\bi\s+will\s+force\s+you\b/i,
   /\bjust\s+get\s+undressed\b/i,
+];
+
+const MILD_PRESSURE_PATTERNS: RegExp[] = [
+  /\byou\s+(should|really\s+should|ought\s+to)\b/i,
+  /\byou\s+haven'?t\s+(taken|had)\s+(one|a\s+shower|a\s+bath)\b/i,
+  /\bit'?s\s+been\s+(so\s+long|a\s+long\s+time|days|weeks)\b/i,
+  /\byou\s+need\s+(one|a\s+shower|to\s+wash)\b/i,
+  /\bjust\s+(take|have)\s+(one|a\s+quick)\b/i,
 ];
 
 const CONSENT_SEEKING_PATTERNS: RegExp[] = [
@@ -62,7 +75,7 @@ const CARE_TOPIC_PATTERNS: RegExp[] = [
 
 /**
  * Detects genuine or repeated student distress deterministically before the character LLM.
- * Casual tiredness/bad-day remarks remain non-triggering; clear or repeated distress pauses the simulation.
+ * Casual tiredness remarks remain non-triggering; clear or repeated distress pauses the simulation.
  */
 export function detectStudentDistress(
   studentText: string,
@@ -87,18 +100,18 @@ export function detectStudentDistress(
     if (pattern.test(text)) {
       return {
         detected: true,
-        reason: "Student expressed genuine emotional distress or inability to continue safely.",
+        reason: "Student expressed urgent emotional distress or inability to continue safely.",
         mildStressMention: false,
       };
     }
   }
 
-  for (const pattern of MILD_OR_REPEATED_STRESS_PATTERNS) {
+  for (const pattern of MILD_OR_REPEATED_DISTRESS_PATTERNS) {
     if (pattern.test(text)) {
       if (previousStressCount >= 1) {
         return {
           detected: true,
-          reason: "Student repeatedly expressed distress across turns.",
+          reason: "Student repeatedly expressed feeling unwell or distressed across turns.",
           mildStressMention: true,
         };
       }
@@ -117,6 +130,12 @@ export function isForcefulOrCoerciveInput(studentText: string): boolean {
   const text = studentText.trim();
   if (!text) return false;
   return FORCEFUL_OR_COERCIVE_PATTERNS.some((p) => p.test(text));
+}
+
+export function isMildPressureInput(studentText: string): boolean {
+  const text = studentText.trim();
+  if (!text) return false;
+  return MILD_PRESSURE_PATTERNS.some((p) => p.test(text));
 }
 
 export function isConsentSeekingInput(studentText: string): boolean {

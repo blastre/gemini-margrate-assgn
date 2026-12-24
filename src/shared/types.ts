@@ -1,9 +1,14 @@
 export type Mood =
+  | "neutral"
+  | "happy"
+  | "confused"
+  | "hesitant"
+  | "comfortable"
+  | "concerned"
   | "anxious"
   | "guarded"
   | "calm"
   | "embarrassed"
-  | "comfortable"
   | "upset"
   | "distressed";
 

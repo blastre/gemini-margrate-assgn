@@ -27,11 +27,16 @@ const PERSONAL_MEMORY_POOL: readonly string[] = [
 ];
 
 const VALID_MOODS: ReadonlySet<Mood> = new Set([
+  "neutral",
+  "happy",
+  "confused",
+  "hesitant",
+  "comfortable",
+  "concerned",
   "anxious",
   "guarded",
   "calm",
   "embarrassed",
-  "comfortable",
   "upset",
   "distressed",
 ]);
